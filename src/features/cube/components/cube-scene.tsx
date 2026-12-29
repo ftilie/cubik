@@ -29,7 +29,7 @@ export interface CubeSceneProps {
   onReady?: () => void;
   /** Cubes with the same name share a remembered camera angle between visits. */
   view: string;
-  /** Which theme to light the cube for. */
+  /** Whether the page behind the cube is dark. */
   dark?: boolean;
 }
 
@@ -583,11 +583,10 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
   return <mesh visible={false} onPointerDown={down}><boxGeometry args={[3, 3, 3]} /></mesh>;
 }
 
-/** A bright room for the light theme, and a dim one with a single lamp for the dark theme. */
-const LIGHTING = {
-  light: { ambient: 0.75, key: 1.5, fill: 0.35, rim: 0.7, reflections: 0.85, shadow: 0.34 },
-  dark: { ambient: 0.6, key: 1.4, fill: 0.35, rim: 0.6, reflections: 0.75, shadow: 0.55 },
-};
+/** The same in both themes: the cube is the content, so only the page around it changes. */
+const LIGHT = { ambient: 0.75, key: 1.5, fill: 0.35, rim: 0.7, reflections: 0.85 };
+/** A shadow needs to be stronger to show on a dark page. */
+const SHADOW = { light: 0.34, dark: 0.55 };
 
 /** Fades the floor shadow out before the edge of the canvas, where it would be cut off in a straight line. */
 function softenEdges(shadow: Group | null) {
@@ -609,7 +608,6 @@ function softenEdges(shadow: Group | null) {
 export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus, autoRotate, zoom = false, onReady, view, dark = false }: CubeSceneProps) {
   const gripRef = useRef<Grip | null>(null);
   const [opening] = useState(() => openingView(view, focus));
-  const light = dark ? LIGHTING.dark : LIGHTING.light;
   return (
     <Canvas
       shadows="percentage"
@@ -623,20 +621,20 @@ export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus,
     >
       <Ready onReady={onReady} />
       {/* A small photo studio: one key light for form and shadow, softboxes for reflections. */}
-      <ambientLight intensity={light.ambient} />
+      <ambientLight intensity={LIGHT.ambient} />
       <directionalLight
         position={[3.5, 8, 6.5]}
-        intensity={light.key}
+        intensity={LIGHT.key}
         castShadow
         shadow-mapSize={[1024, 1024]}
         shadow-radius={5}
         shadow-normalBias={0.03}
         shadow-camera-left={-3.2} shadow-camera-right={3.2} shadow-camera-top={3.2} shadow-camera-bottom={-3.2}
       />
-      <directionalLight position={[-3, 2, 8]} intensity={light.fill} />
-      <directionalLight position={[8, 1, 1]} intensity={light.fill} />
-      <directionalLight position={[-6, -3, -6]} intensity={light.rim} />
-      <Environment resolution={256} frames={1} environmentIntensity={light.reflections}>
+      <directionalLight position={[-3, 2, 8]} intensity={LIGHT.fill} />
+      <directionalLight position={[8, 1, 1]} intensity={LIGHT.fill} />
+      <directionalLight position={[-6, -3, -6]} intensity={LIGHT.rim} />
+      <Environment resolution={256} frames={1} environmentIntensity={LIGHT.reflections}>
         <color attach="background" args={["#3a3b40"]} />
         <Lightformer form="rect" intensity={2} position={[0, 7, 0]} rotation-x={Math.PI / 2} scale={[9, 4, 1]} />
         <Lightformer form="rect" intensity={2.2} position={[-4, 2.5, 7]} rotation-y={Math.PI * 0.84} scale={[2.2, 7, 1]} />
@@ -647,7 +645,7 @@ export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus,
       <Cubies state={state} turn={turn} view={view} gripRef={gripRef} />
       {hint && <Hint move={hint} />}
       {(onTurn || onSticker) && <Pointer onTurn={onTurn} onSticker={onSticker} gripRef={gripRef} />}
-      <ContactShadows ref={softenEdges} position={[0, -2.15, 0]} opacity={light.shadow} scale={9} blur={3} far={3.4} resolution={256} />
+      <ContactShadows ref={softenEdges} position={[0, -2.15, 0]} opacity={dark ? SHADOW.dark : SHADOW.light} scale={9} blur={3} far={3.4} resolution={256} />
       <Rig focus={focus} autoRotate={autoRotate} zoom={zoom} view={view} />
     </Canvas>
   );
