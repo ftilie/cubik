@@ -1,16 +1,16 @@
 "use client";
 
-import { ContactShadows, Environment, Lightformer, OrbitControls } from "@react-three/drei";
+import { ContactShadows, Environment, Lightformer } from "@react-three/drei";
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   BufferGeometry, Color, CylinderGeometry, Float32BufferAttribute, Group, MathUtils, Mesh, MeshBasicMaterial, MeshPhysicalMaterial, NeutralToneMapping, PerspectiveCamera,
-  Quaternion, SphereGeometry, Spherical, Vector3,
+  Quaternion, SphereGeometry, Vector3,
 } from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
-import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import { baseOf, faceletAt, FACELETS, moveFor, turnOf, type Axis, type Face, type Facelet, type Move, type Vec3 } from "../engine";
 import type { TurnEvent } from "../store/cube-store";
+import { between, lookFrom, place, poseOf, straighten, turnBetween, type Pose } from "./pose";
 import { FLIGHT_MS, onRedraw } from "./stage-store";
 import { sticker as stickerColors } from "@/theme/tokens";
 
@@ -27,7 +27,7 @@ export interface CubeSceneProps {
   autoRotate?: boolean;
   zoom?: boolean;
   onReady?: () => void;
-  /** Cubes with the same name share a remembered camera angle between visits. */
+  /** Names the page's cube. When it changes, the cube has arrived on another page. */
   view: string;
   /** Whether the page behind the cube is dark. */
   dark?: boolean;
@@ -126,7 +126,7 @@ function shapeFor({ position, normal }: Facelet, rotation: Quaternion) {
     const radii = (cut: number, tight: number) => inner.map((is) => (is ? cut : tight)) as unknown as Radii;
     shape = {
       shell: plate({ half: 0.494, radii: radii(0.31, 0.085), depth: SHELL_DEPTH, bevel: 0.034, dome: 0 }),
-      tile: plate({ half: 0.457, radii: radii(0.275, 0.075), depth: 0.026, bevel: 0.013, dome: 0.005 }),
+      tile: plate({ half: 0.457, radii: radii(0.275, 0.075), depth: 0.026, bevel: 0.013, dome: 0.018 }),
     };
     shapes.set(key, shape);
   }
@@ -151,7 +151,7 @@ const SEAMS = [0, 1, 2].flatMap((axis) => [-0.5, 0.5].map((at) => {
 const BODY = new MeshPhysicalMaterial({ color: "#121316", roughness: 0.52, envMapIntensity: 0.6 });
 const COLORS = Object.fromEntries(Object.entries(stickerColors).map(([key, color]) => [key, new Color(color)]));
 /** Each tile has its own material, so its colour can fade independently. They share one shader. */
-const TILE_MATERIALS = FACELETS.map(() => new MeshPhysicalMaterial({ roughness: 0.4, clearcoat: 0.35, clearcoatRoughness: 0.25 }));
+const TILE_MATERIALS = FACELETS.map(() => new MeshPhysicalMaterial({ roughness: 0.42, clearcoat: 0.8, clearcoatRoughness: 0.2 }));
 /** When each tile joins a colour change: a ripple from the top left, from 0 to 1. */
 const RIPPLE = FACELETS.map(({ position: [x, y, z] }) => (x - y + z + 3) / 6);
 const HINT_MATERIAL = new MeshBasicMaterial({ color: "#0a84ff" });
@@ -352,13 +352,12 @@ function Cubies({ state, turn, view, gripRef }: Pick<CubeSceneProps, "state" | "
 }
 
 function Hint({ move }: { move: Move }) {
-  const camera = useThree((s) => s.camera);
   const { axis, layers, quarters } = turnOf(move);
   const reach = 2.28;
   const arc = Math.PI * 0.8;
   const plane = new Quaternion().setFromUnitVectors(Z, AXES[axis]);
   // Centre the arrow on the side facing the viewer, so its head is never behind the cube.
-  const toward = camera.position.clone().applyQuaternion(plane.clone().invert());
+  const toward = eye.position.clone().applyQuaternion(plane.clone().invert());
   const middle = Math.atan2(toward.y, toward.x);
   const direction = Math.sign(quarters);
   const tip = middle + (direction * arc) / 2;
@@ -395,24 +394,49 @@ const VIEWS: Record<Face | "home", Vec3> = {
 };
 const FOV = 30;
 
-/** Where each cube was last seen from, as a direction whose length is the zoom (1 = default). */
-const remembered = new Map<string, Vec3>();
+const poseFor = (face: Face | "home") => lookFrom(VIEWS[face]);
+const HOME_POSE = poseFor("home");
 
-function openingView(view: string, focus: CubeSceneProps["focus"]): Vec3 {
-  const seen = remembered.get(view);
-  if (seen && !focus) return seen;
-  return new Vector3(...VIEWS[focus?.face ?? "home"]).normalize().toArray();
-}
+/**
+ * The angle the cube was last left at. All pages share it, so the cube doesn't turn on its way
+ * from one to another. Pages that turn it themselves, to spin it or show a face, don't change it.
+ */
+let resting = HOME_POSE;
 
-const shortestTurn = (from: number, to: number) => MathUtils.euclideanModulo(to - from + Math.PI, Math.PI * 2) - Math.PI;
+const openingPose = (focus: CubeSceneProps["focus"]) => (focus ? poseFor(focus.face) : resting);
 
+/**
+ * Where the cube is seen from, in its own coordinates. The real camera never leaves the home
+ * view: the cube turns in front of it instead, as in the hand, so whichever faces are in view,
+ * including the top and bottom, get the same light, reflections and shadow.
+ */
+const eye = new PerspectiveCamera();
+const HOME = new Vector3(...VIEWS.home).normalize();
+const FROM_HOME = HOME_POSE.turn.clone().invert();
+/** The rotation of the room as the cube sees it. The cube's own rotation is the inverse. */
+const roomRotation = () => eye.quaternion.clone().multiply(FROM_HOME);
+
+/** Dragging orbits only while this is on. Turning a layer switches it off. */
+const orbit = { enabled: true };
+const ZOOM = { min: 0.7, max: 1.5 };
+
+/**
+ * Moves the eye. Dragging has no poles to stop at: the cube tumbles freely, as it would in
+ * the hand, which orbit controls with a fixed "up" cannot do.
+ */
 function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "autoRotate" | "zoom" | "view">) {
   const fitted = useRef(1);
-  const controls = useRef<OrbitControlsImpl>(null);
-  const glideRef = useRef<{ from: Spherical; to: Spherical; elapsed: number | null; ms: number } | null>(null);
+  const glideRef = useRef<{ from: Pose; to: Pose; elapsed: number | null; ms: number } | null>(null);
+  /** Rotation still to be applied, in radians, so that a drag eases out. */
+  const pending = useRef({ x: 0, y: 0 });
+  const dragging = useRef(false);
   const atView = useRef(view);
   const spinning = useRef(autoRotate);
-  useEffect(() => { spinning.current = autoRotate; }, [autoRotate]);
+  const guided = useRef(false);
+  useEffect(() => {
+    spinning.current = autoRotate;
+    guided.current = Boolean(autoRotate || (focus && focus.face !== "home"));
+  }, [autoRotate, focus]);
   const gl = useThree((s) => s.gl);
   const setSize = useThree((s) => s.setSize);
   const scene = useThree((s) => s.scene);
@@ -426,8 +450,9 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
   const distance = 2.8 / Math.sin(narrow);
   useLayoutEffect(() => {
     // Rescale rather than reset, so resizing keeps the user's zoom.
-    camera.position.multiplyScalar(distance / fitted.current);
+    eye.position.multiplyScalar(distance / fitted.current);
     fitted.current = distance;
+    camera.position.setLength(eye.position.length());
     // Resizing clears the canvas. Draw again before the browser can show it empty.
     gl.render(scene, camera);
     invalidate();
@@ -439,57 +464,156 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
     invalidate();
   }), [gl, scene, camera, setSize, invalidate]);
 
-  // Leaving a page: remember its angle, or where it was heading.
+  // Leaving a page: keep its angle, or the one it was heading for.
   useEffect(() => () => {
-    const heading = glideRef.current && new Vector3().setFromSpherical(glideRef.current.to);
-    remembered.set(view, (heading ?? camera.position.clone().divideScalar(fitted.current)).toArray());
+    if (!guided.current) resting = glideRef.current?.to ?? poseOf(eye, fitted.current);
     glideRef.current = null;
-  }, [camera, view]);
+  }, [view]);
 
   useEffect(() => {
     const arrived = atView.current !== view;
     atView.current = view;
     if (!arrived && !focus) return;
-    const from = new Spherical().setFromVector3(camera.position.clone().divideScalar(fitted.current));
-    const to = new Spherical().setFromVector3(new Vector3(...(arrived ? openingView(view, focus) : new Vector3(...VIEWS[focus!.face]).normalize().toArray())));
-    // A cube that is always rotating has no angle worth returning to. It carries on from here.
-    if (arrived && spinning.current) to.theta = from.theta;
+    const from = poseOf(eye, fitted.current);
+    // A cube that is always rotating has no angle worth returning to. It only straightens up.
+    const to = arrived && spinning.current ? straighten(from, HOME_POSE) : arrived ? openingPose(focus) : poseFor(focus!.face);
     // Big turns take longer, so the cube never whips round.
-    const angle = Math.abs(shortestTurn(from.theta, to.theta));
+    const angle = turnBetween(from, to);
+    pending.current = { x: 0, y: 0 };
     glideRef.current = { from, to, elapsed: null, ms: reducedMotion() ? 0 : Math.max(arrived ? FLIGHT_MS : 520, angle * 720) };
     invalidate();
-  }, [camera, view, focus, invalidate]);
+  }, [view, focus, invalidate]);
 
+  useEffect(() => {
+    const canvas = gl.domElement;
+    const fingers = new Map<number, { x: number; y: number }>();
+    const spread = () => {
+      const [a, b] = [...fingers.values()];
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    };
+    const zoomBy = (factor: number) => {
+      glideRef.current = null;
+      eye.position.setLength(MathUtils.clamp(eye.position.length() * factor, fitted.current * ZOOM.min, fitted.current * ZOOM.max));
+      invalidate();
+    };
+    const down = (e: PointerEvent) => {
+      if (e.button > 0) return;
+      fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      dragging.current = true;
+    };
+    const move = (e: PointerEvent) => {
+      const last = fingers.get(e.pointerId);
+      if (!last) return;
+      const before = fingers.size === 2 ? spread() : 0;
+      const dx = e.clientX - last.x, dy = e.clientY - last.y;
+      fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (!orbit.enabled) return;
+      if (fingers.size === 1) {
+        glideRef.current = null;
+        const pace = (Math.PI * 2 * 0.8) / canvas.clientHeight;
+        pending.current.x += dx * pace;
+        pending.current.y += dy * pace;
+        invalidate();
+      } else if (before && zoom) zoomBy(before / Math.max(spread(), 1));
+    };
+    const up = (e: PointerEvent) => {
+      fingers.delete(e.pointerId);
+      dragging.current = fingers.size > 0;
+    };
+    const wheel = (e: WheelEvent) => {
+      e.preventDefault();
+      // Pinching a trackpad arrives as a wheel with Ctrl held and much smaller steps.
+      const pixels = e.deltaY * (e.deltaMode ? 16 : 1) * (e.ctrlKey ? 8 : 1);
+      zoomBy(Math.exp(MathUtils.clamp(pixels, -120, 120) * 0.001));
+    };
+    canvas.addEventListener("pointerdown", down);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    if (zoom) canvas.addEventListener("wheel", wheel, { passive: false });
+    return () => {
+      canvas.removeEventListener("pointerdown", down);
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      canvas.removeEventListener("wheel", wheel);
+      dragging.current = false;
+    };
+  }, [gl, zoom, invalidate]);
+
+  // Runs before the cube is posed to match.
   useFrame((_, delta) => {
     const active = glideRef.current;
-    if (!active) return;
-    active.elapsed = advance(active.elapsed, delta);
-    const { from, to, ms } = active;
-    const t = ms ? Math.min(1, active.elapsed / ms) : 1;
-    const k = MathUtils.smootherstep(t, 0, 1);
-    // Go round whichever way is shorter.
-    const around = shortestTurn(from.theta, to.theta);
-    const now = new Spherical(MathUtils.lerp(from.radius, to.radius, k) * distance, MathUtils.lerp(from.phi, to.phi, k), from.theta + around * k);
-    camera.position.setFromSpherical(now);
-    camera.lookAt(0, 0, 0);
-    if (t === 1) glideRef.current = null;
+    if (active) {
+      active.elapsed = advance(active.elapsed, delta);
+      const { from, to, ms } = active;
+      const t = ms ? Math.min(1, active.elapsed / ms) : 1;
+      const k = MathUtils.smootherstep(t, 0, 1);
+      place(eye, between(from, to, k), distance);
+      if (t === 1) glideRef.current = null;
+      invalidate();
+      return;
+    }
+    const left = pending.current;
+    const share = 1 - Math.exp(-4.4 * Math.min(delta, 0.064));
+    const x = left.x * share, y = left.y * share;
+    left.x -= x;
+    left.y -= y;
+    const spin = autoRotate && !dragging.current && !reducedMotion() ? 0.115 * Math.min(delta, 0.064) : 0;
+    if (Math.abs(x) + Math.abs(y) + spin < 1e-5) return;
+    // Sideways turns about the room’s upright, so a level cube stays level; up and down about the screen.
+    const upright = new Vector3(0, 1, 0).applyQuaternion(roomRotation());
+    const across = new Vector3(1, 0, 0).applyQuaternion(eye.quaternion);
+    const rotation = new Quaternion().setFromAxisAngle(upright, -x - spin).multiply(new Quaternion().setFromAxisAngle(across, -y));
+    eye.position.applyQuaternion(rotation);
+    eye.quaternion.premultiply(rotation).normalize();
     invalidate();
-  });
+  }, -2);
 
+  return null;
+}
+
+/** The lights and the floor, with the cube posed among them. */
+function Room({ dark, children }: { dark: boolean; children: ReactNode }) {
+  const cube = useRef<Group>(null);
+  const floor = useRef<Group>(null);
+  useFrame(({ camera }) => {
+    if (!cube.current || !floor.current) return;
+    camera.position.copy(HOME).multiplyScalar(eye.position.length());
+    camera.lookAt(0, 0, 0);
+    const rotation = roomRotation();
+    // A tilted cube reaches further down, so the floor makes way for its corners.
+    const { x, y, z } = new Vector3(0, 1, 0).applyQuaternion(rotation);
+    floor.current.position.y = -1.5 * (Math.abs(x) + Math.abs(y) + Math.abs(z)) - 0.65;
+    cube.current.quaternion.copy(rotation.invert());
+  }, -1);
   return (
-    <OrbitControls
-      ref={controls}
-      makeDefault
-      enablePan={false}
-      enableZoom={zoom}
-      minDistance={distance * 0.7}
-      maxDistance={distance * 1.5}
-      rotateSpeed={0.8}
-      dampingFactor={0.07}
-      autoRotate={autoRotate && !reducedMotion()}
-      autoRotateSpeed={1.1}
-      onStart={() => { glideRef.current = null; }}
-    />
+    <>
+      {/* A small photo studio: one key light for form and shadow, softboxes for reflections. */}
+      <ambientLight intensity={LIGHT.ambient} />
+      <directionalLight
+        position={[3.5, 8, 6.5]}
+        intensity={LIGHT.key}
+        castShadow
+        shadow-mapSize={[1024, 1024]}
+        shadow-radius={5}
+        shadow-normalBias={0.03}
+        shadow-camera-left={-3.2} shadow-camera-right={3.2} shadow-camera-top={3.2} shadow-camera-bottom={-3.2}
+      />
+      <directionalLight position={[-3, 2, 8]} intensity={LIGHT.fill} />
+      <directionalLight position={[8, 1, 1]} intensity={LIGHT.fill} />
+      <directionalLight position={[-6, -3, -6]} intensity={LIGHT.rim} />
+      <Environment resolution={256} frames={1} environmentIntensity={LIGHT.reflections}>
+        <color attach="background" args={["#2a2b2f"]} />
+        <Lightformer form="rect" intensity={2} position={[0, 7, 0]} rotation-x={Math.PI / 2} scale={[9, 4, 1]} />
+        {STRIPS.map((position, i) => <Lightformer key={i} form="rect" intensity={1.7} position={[...position]} target={[0, 0, 0]} scale={[2.4, 10, 1]} />)}
+        <Lightformer form="rect" intensity={0.8} position={[0, -6, 0]} rotation-x={-Math.PI / 2} scale={[8, 8, 1]} />
+      </Environment>
+      <group ref={floor}>
+        <ContactShadows ref={softenEdges} opacity={dark ? SHADOW.dark : SHADOW.light} scale={9} blur={3} far={3.4} resolution={256} />
+      </group>
+      <group ref={cube}>{children}</group>
+    </>
   );
 }
 
@@ -497,7 +621,6 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
 function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" | "onSticker"> & { gripRef: RefObject<Grip | null> }) {
   const camera = useThree((s) => s.camera);
   const size = useThree((s) => s.size);
-  const get = useThree((s) => s.get);
   const invalidate = useThree((s) => s.invalidate);
   const cleanup = useRef<(() => void) | null>(null);
   useEffect(() => () => cleanup.current?.(), []);
@@ -505,19 +628,20 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
   const down = (event: ThreeEvent<PointerEvent>) => {
     if (!event.face || cleanup.current || event.nativeEvent.button > 0) return;
     const normal = event.face.normal.toArray().map(Math.round) as [number, number, number];
-    const hit = event.point.toArray();
+    const hit = event.eventObject.worldToLocal(event.point.clone()).toArray();
     const cubie = hit.map((v) => MathUtils.clamp(Math.round(v), -1, 1)) as [number, number, number];
     const facelet = faceletAt(cubie, normal);
     const { clientX, clientY, pointerId } = event.nativeEvent;
-    const controls = get().controls as OrbitControlsImpl | null;
-    if (onTurn && controls) controls.enabled = false;
+    if (onTurn) orbit.enabled = false;
     let moved = false;
     let hold: { grip: Grip; x: number; y: number } | null = null;
     let last = { angle: 0, time: event.nativeEvent.timeStamp, speed: 0 };
 
     /** Picks the layer that this drag follows most closely on screen. */
     const grab = (dx: number, dy: number) => {
-      const screen = (v: Vector3) => v.project(camera).multiply(new Vector3(size.width / 2, -size.height / 2, 0));
+      eye.projectionMatrix.copy(camera.projectionMatrix);
+      eye.updateMatrixWorld();
+      const screen = (v: Vector3) => v.project(eye).multiply(new Vector3(size.width / 2, -size.height / 2, 0));
       const origin = screen(new Vector3(...hit));
       let best = 0;
       for (const along of [0, 1, 2] as Axis[]) {
@@ -572,7 +696,7 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
-      if (controls) controls.enabled = true;
+      orbit.enabled = true;
       cleanup.current = null;
     };
     window.addEventListener("pointermove", move);
@@ -584,7 +708,16 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
 }
 
 /** The same in both themes: the cube is the content, so only the page around it changes. */
-const LIGHT = { ambient: 0.75, key: 1.5, fill: 0.35, rim: 0.7, reflections: 0.85 };
+const LIGHT = { ambient: 0.3, key: 1.6, fill: 0.35, rim: 0.7, reflections: 0.9 };
+/**
+ * Tall strip lights in a ring, with dark gaps between them. A tile only looks glossy where the
+ * edge of a light falls across it, so the ring gives every side in view an edge to catch. They reach
+ * below the cube because its sides, seen from above, reflect what is low down.
+ */
+const STRIPS = Array.from({ length: 8 }, (_, i) => {
+  const angle = ((i + 0.5) / 8) * Math.PI * 2;
+  return [Math.sin(angle) * 8, 0, Math.cos(angle) * 8] as const;
+});
 /** A shadow needs to be stronger to show on a dark page. */
 const SHADOW = { light: 0.34, dark: 0.55 };
 
@@ -607,7 +740,8 @@ function softenEdges(shadow: Group | null) {
 
 export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus, autoRotate, zoom = false, onReady, view, dark = false }: CubeSceneProps) {
   const gripRef = useRef<Grip | null>(null);
-  const [opening] = useState(() => openingView(view, focus));
+  // Before the first frame, so the cube never appears at the wrong angle.
+  useState(() => place(eye, openingPose(focus), 1));
   return (
     <Canvas
       shadows="percentage"
@@ -615,38 +749,17 @@ export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus,
       resize={{ offsetSize: true }}
       frameloop={autoRotate ? "always" : "demand"}
       dpr={[1, 2]}
-      camera={{ fov: FOV, position: [...opening], near: 1, far: 60 }}
+      camera={{ fov: FOV, position: HOME.toArray(), near: 1, far: 60 }}
       gl={{ antialias: true, alpha: true, toneMapping: NeutralToneMapping }}
       style={{ touchAction: "none", cursor: onSticker ? "pointer" : "grab" }}
     >
       <Ready onReady={onReady} />
-      {/* A small photo studio: one key light for form and shadow, softboxes for reflections. */}
-      <ambientLight intensity={LIGHT.ambient} />
-      <directionalLight
-        position={[3.5, 8, 6.5]}
-        intensity={LIGHT.key}
-        castShadow
-        shadow-mapSize={[1024, 1024]}
-        shadow-radius={5}
-        shadow-normalBias={0.03}
-        shadow-camera-left={-3.2} shadow-camera-right={3.2} shadow-camera-top={3.2} shadow-camera-bottom={-3.2}
-      />
-      <directionalLight position={[-3, 2, 8]} intensity={LIGHT.fill} />
-      <directionalLight position={[8, 1, 1]} intensity={LIGHT.fill} />
-      <directionalLight position={[-6, -3, -6]} intensity={LIGHT.rim} />
-      <Environment resolution={256} frames={1} environmentIntensity={LIGHT.reflections}>
-        <color attach="background" args={["#3a3b40"]} />
-        <Lightformer form="rect" intensity={2} position={[0, 7, 0]} rotation-x={Math.PI / 2} scale={[9, 4, 1]} />
-        <Lightformer form="rect" intensity={2.2} position={[-4, 2.5, 7]} rotation-y={Math.PI * 0.84} scale={[2.2, 7, 1]} />
-        <Lightformer form="rect" intensity={2} position={[8, 2, 1.5]} rotation-y={-Math.PI / 2} scale={[2.5, 7, 1]} />
-        <Lightformer form="rect" intensity={1.6} position={[-7, 1, -4]} rotation-y={Math.PI / 2} scale={[4, 6, 1]} />
-        <Lightformer form="rect" intensity={0.8} position={[0, -6, 0]} rotation-x={-Math.PI / 2} scale={[8, 8, 1]} />
-      </Environment>
-      <Cubies state={state} turn={turn} view={view} gripRef={gripRef} />
-      {hint && <Hint move={hint} />}
-      {(onTurn || onSticker) && <Pointer onTurn={onTurn} onSticker={onSticker} gripRef={gripRef} />}
-      <ContactShadows ref={softenEdges} position={[0, -2.15, 0]} opacity={dark ? SHADOW.dark : SHADOW.light} scale={9} blur={3} far={3.4} resolution={256} />
       <Rig focus={focus} autoRotate={autoRotate} zoom={zoom} view={view} />
+      <Room dark={dark}>
+        <Cubies state={state} turn={turn} view={view} gripRef={gripRef} />
+        {hint && <Hint move={hint} />}
+        {(onTurn || onSticker) && <Pointer onTurn={onTurn} onSticker={onSticker} gripRef={gripRef} />}
+      </Room>
     </Canvas>
   );
 }

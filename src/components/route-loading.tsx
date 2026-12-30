@@ -9,6 +9,7 @@ import { EditorStage } from "@/features/editor/editor-stage";
 import { EMPTY } from "@/features/editor/editor-store";
 import { Timeline } from "@/features/playback/timeline";
 import { ArticleLayout } from "./article-layout";
+import { HomeIntro } from "./home-intro";
 import { HomeLayout } from "./home-layout";
 import { LoadingScreen } from "./loading-screen";
 import { ArticleSkeleton, PanelSkeleton } from "./skeletons";
@@ -27,7 +28,7 @@ export function RouteLoading({ panelOnly = false }: { panelOnly?: boolean }) {
   const stage = ready ? <CubeDock /> : <LoadingScreen fill />;
   let content;
   if (path === "/learn") content = <ArticleLayout stage={stage}><ArticleSkeleton /></ArticleLayout>;
-  else if (path === "/") content = ready ? <HomeLayout stage={stage} /> : <LoadingScreen />;
+  else if (path === "/") content = ready ? <HomeLayout stage={stage}><HomeIntro /></HomeLayout> : <LoadingScreen />;
   else if (path === "/editor") content = <Workspace stage={<EditorStage cube={stage} net={<Box sx={{ visibility: "hidden" }}><CubeNet state={EMPTY} maxWidth={400} /></Box>} />}><PanelSkeleton path={path} /></Workspace>;
   else content = <Workspace stage={stage} footer={path === "/scan" ? undefined : <Timeline />}><PanelSkeleton path={path} /></Workspace>;
   return <Box role="status" aria-label="Loading">{content}</Box>;

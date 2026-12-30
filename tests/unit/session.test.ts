@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { applyMoves, isSolved, parseMoves, SOLVED, validate } from "@/features/cube/engine";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyMoves, invert, isSolved, parseMoves, simplify, SOLVED, validate } from "@/features/cube/engine";
 import { useCubeStore } from "@/features/cube/store/cube-store";
 import { usePlaybackStore } from "@/features/playback/playback-store";
 import * as session from "@/features/playback/session";
@@ -68,17 +68,73 @@ it("stays in step with the cube however playback is driven", async () => {
   expect(moves.length).toBeGreaterThan(0);
 });
 
-it("drops the solution when the user turns the cube", async () => {
-  session.turn("R");
-  await session.solve();
-  session.play();
-  session.turn("U");
-  await vi.runAllTimersAsync();
-  expect(playback().sequence).toBeNull();
-  session.undo();
-  session.undo();
-  session.undo();
-  expect(cube()).toBe(SOLVED);
+describe("turning the cube by hand during a solution", () => {
+  const start = async () => {
+    session.load(applyMoves(SOLVED, parseMoves("R U F2 L' D B2 U'")));
+    await session.solve();
+    return playback().sequence!.moves;
+  };
+  const inStep = () => expect(cube()).toBe(playback().sequence!.states[playback().index]);
+
+  it("follows the right moves to a solved cube, with half turns as two quarters", async () => {
+    const moves = await start();
+    expect(moves.some((m) => m.endsWith("2"))).toBe(true);
+    for (const [i, move] of moves.entries()) {
+      if (move.endsWith("2")) {
+        session.turn(move[0] as "U");
+        inStep();
+        session.turn(move[0] as "U");
+      } else session.turn(move);
+      inStep();
+      expect(playback()).toMatchObject({ index: i + 1, sequence: { moves } });
+    }
+    expect(isSolved(cube())).toBe(true);
+  });
+
+  it("asks for wrong turns to be put back, then carries on", async () => {
+    const moves = await start();
+    session.turn(moves[0]);
+    const axis = (m: string) => "UDE RLM FBS".split(" ").findIndex((group) => group.includes(m[0]));
+    const wrong = parseMoves("U R F").filter((m) => axis(m) !== axis(moves[0]) && axis(m) !== axis(moves[1]))[0] ?? "S";
+    session.turn(wrong);
+    inStep();
+    expect(playback().sequence!.moves[playback().index]).toBe(invert(wrong));
+    session.turn(invert(wrong));
+    expect(playback()).toMatchObject({ index: 1, sequence: { moves } });
+
+    // The previous button and undo take a mistake back just as well.
+    for (const back of [session.previous, session.undo]) {
+      session.turn(wrong);
+      back();
+      inStep();
+      expect(playback()).toMatchObject({ index: 1, sequence: { moves } });
+    }
+
+    session.turn(wrong);
+    session.play();
+    await vi.runAllTimersAsync();
+    expect(isSolved(cube())).toBe(true);
+  });
+
+  it("pauses playback and stays solvable whatever is turned", async () => {
+    await start();
+    session.play();
+    for (const move of parseMoves("U M' R2 L S F' E B D2 U")) {
+      session.turn(move);
+      expect(playback().playing).toBe(false);
+      inStep();
+    }
+    session.play();
+    await vi.runAllTimersAsync();
+    expect(isSolved(cube())).toBe(true);
+  });
+});
+
+it("simplifies moves without changing what they do", () => {
+  expect(simplify(parseMoves("R R"))).toEqual(["R2"]);
+  expect(simplify(parseMoves("U F F' U' R"))).toEqual(["R"]);
+  expect(simplify(parseMoves("R L R'"))).toEqual(["L"]);
+  expect(simplify(parseMoves("R U R'"))).toEqual(["R", "U", "R'"]);
 });
 
 it("holds a solution and finishes a scramble when the cube leaves the screen", async () => {

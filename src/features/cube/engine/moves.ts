@@ -49,6 +49,27 @@ export function invert(move: Move): Move {
 
 export const invertAll = (moves: readonly Move[]) => moves.map(invert).reverse();
 
+/**
+ * Shortens a sequence without changing what it does: R R becomes R2, and R R' disappears.
+ * Moves about the same axis can swap places, so R L R' becomes L.
+ */
+export function simplify(moves: readonly Move[]): Move[] {
+  const out: Move[] = [];
+  for (const move of moves) {
+    let at = out.length - 1;
+    while (at >= 0 && baseOf(out[at]) !== baseOf(move) && turnOf(out[at]).axis === turnOf(move).axis) at--;
+    if (at < 0 || baseOf(out[at]) !== baseOf(move)) {
+      out.push(move);
+      continue;
+    }
+    const count = (m: Move) => ({ "": 1, "2": 2, "'": 3 })[suffixOf(m)];
+    const total = (count(out[at]) + count(move)) % 4;
+    if (total) out[at] = `${baseOf(move)}${(["", "2", "'"] as const)[total - 1]}`;
+    else out.splice(at, 1);
+  }
+  return out;
+}
+
 const PATTERN = /^[URFDLBMESxyz](?:'|2)?$/;
 export const isMove = (token: string): token is Move => PATTERN.test(token);
 

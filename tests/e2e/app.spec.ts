@@ -37,6 +37,123 @@ test("scramble, solve, and step through the solution", async ({ page }) => {
   expect(await state(page)).toBe(SOLVED);
 });
 
+test("playback controls stay centred, and the current move stays in view", async ({ page }) => {
+  await page.goto("/studio");
+  await page.getByRole("button", { name: "Scramble", exact: true }).click();
+  const bar = page.getByRole("region", { name: "Scramble" });
+  const play = bar.getByRole("button", { name: "Replay" });
+  await expect(play).toBeVisible({ timeout: 40_000 });
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(bar.locator("[aria-current=step]")).toBeInViewport({ ratio: 1 });
+    const [outer, inner] = [(await bar.boundingBox())!, (await play.boundingBox())!];
+    expect(Math.abs(outer.x + outer.width / 2 - inner.x - inner.width / 2)).toBeLessThan(1);
+    // Going back to the start by mistake loses your place, so it must not be under Play.
+    const restart = (await bar.getByRole("button", { name: "Back to start" }).boundingBox())!;
+    expect(restart.x > inner.x + inner.width + 16 || restart.x + restart.width < inner.x - 16).toBe(true);
+  }
+});
+
+test("pages open at the top, with the whole cube in view", async ({ page }) => {
+  await page.goto("/learn");
+  await page.locator("canvas").waitFor();
+  for (const name of ["Solve", "Studio", "Editor", "Scan"]) {
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Learn the cube");
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(500);
+    await page.getByRole("link", { name, exact: true }).click();
+    await expect(page).toHaveURL(`/${name.toLowerCase()}`);
+    await page.waitForTimeout(900);
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    await expect(page.locator("canvas")).toBeInViewport({ ratio: 0.99 });
+    await page.getByRole("link", { name: "Learn", exact: true }).click();
+    await expect(page).toHaveURL("/learn");
+  }
+});
+
+test("the cube goes straight to its place on the home page while that loads", async ({ page }) => {
+  await page.route((url) => url.searchParams.has("_rsc"), async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await route.continue().catch(() => {});
+  });
+  await page.goto("/studio");
+  await page.locator("canvas").waitFor();
+  await page.waitForTimeout(1000);
+  await page.evaluate(() => {
+    const seen: { path: string; y: number }[] = [];
+    Object.assign(window, { seen });
+    const look = () => {
+      const box = document.querySelector("canvas")!.getBoundingClientRect();
+      seen.push({ path: location.pathname, y: box.y + box.height / 2 });
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  await page.getByRole("link", { name: "Cubik home" }).click();
+  await expect(page).toHaveURL("/");
+  await page.waitForTimeout(1800);
+  const seen = await page.evaluate(() => (window as unknown as { seen: { path: string; y: number }[] }).seen);
+  // The first frame on the new page is read before the flight starts.
+  const heights = seen.slice(seen.findIndex((s) => s.path === "/") + 2).map((s) => s.y);
+  const [from, to] = [seen[0].y, heights.at(-1)!];
+  expect(Math.max(...heights)).toBeLessThan(Math.max(from, to) + 2);
+  expect(Math.min(...heights)).toBeGreaterThan(Math.min(from, to) - 2);
+});
+
+test("the header and stage buttons line up on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto("/studio");
+  const center = async (name: string) => {
+    const box = (await page.getByRole("button", { name }).filter({ visible: true }).boundingBox())!;
+    return box.x + box.width / 2;
+  };
+  expect(await center("Reset the view")).toBeCloseTo(await center("Switch between light and dark"), 0);
+});
+
+test("tumble the cube past its poles, then turn a layer that is upside down", async ({ page }) => {
+  await page.goto("/studio");
+  await page.locator("canvas").waitFor();
+  await page.waitForTimeout(500);
+  const box = (await page.locator("canvas").boundingBox())!;
+  const drag = async (x: number, y: number, dx: number, dy: number) => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 6 });
+    await page.mouse.up();
+  };
+  // Half a turn upwards, in two strokes beside the cube.
+  const half = box.height / 2 / 0.8;
+  for (let i = 0; i < 2; i++) await drag(box.x + 8, box.y + box.height * 0.8, 0, -half / 2);
+  await page.waitForTimeout(1500);
+
+  // The bottom is now on top, with the left face at the front left. Drag its middle layer to the right.
+  const unit = Math.min(box.width, box.height) / 12;
+  await drag(box.x + box.width / 2 - unit * 1.2, box.y + box.height / 2 + unit * 2, unit * 1.5, unit * 0.4);
+  expect(await state(page)).toBe(applyMoves(SOLVED, ["E'"]));
+});
+
+test("solve by turning the cube by hand", async ({ page }) => {
+  await page.goto("/studio");
+  await page.locator("canvas").waitFor();
+  for (const key of ["r", "u", "f"]) await page.keyboard.press(key);
+  await page.goto("/solve");
+  await page.locator("canvas").waitFor();
+  await page.getByRole("button", { name: "Find a solution" }).click();
+  const instruction = page.getByTestId("instruction");
+  await expect(instruction).toContainText("Move 1 of 3", { timeout: 30_000 });
+
+  await page.keyboard.press("Shift+F");
+  await expect(instruction).toContainText("Move 2 of 3");
+  await page.keyboard.press("r");
+  await expect(instruction).toContainText("That wasn’t the next move.");
+  await page.keyboard.press("Shift+R");
+  await expect(instruction).toContainText("Move 2 of 3");
+  await page.keyboard.press("Shift+U");
+  await page.keyboard.press("Shift+R");
+  await expect(page.getByRole("heading", { name: "Solved", exact: true })).toBeVisible();
+  expect(await state(page)).toBe(SOLVED);
+});
+
 test("turn layers by button, keyboard and drag; undo; survive a reload", async ({ page }) => {
   await page.goto("/studio");
   await page.locator("canvas").waitFor();

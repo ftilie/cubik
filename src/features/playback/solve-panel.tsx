@@ -7,7 +7,7 @@ import { Camera, Paintbrush, Shuffle } from "lucide-react";
 import Link from "next/link";
 import { LoadingScreen } from "@/components/loading-screen";
 import { Notice } from "@/components/notice";
-import { COLOR_NAMES, describe, isSolved, type Face } from "@/features/cube/engine";
+import { COLOR_NAMES, describe, invert, isSolved, type Face } from "@/features/cube/engine";
 import { useCubeStore } from "@/features/cube/store/cube-store";
 import { usePlaybackStore } from "./playback-store";
 import { scramble, solve, useSolverStatus } from "./session";
@@ -65,6 +65,8 @@ export function SolvePanel() {
   // While playing, describe the move on screen; while paused, the one to do next.
   const shown = playing ? Math.max(0, index - 1) : index;
   const move = sequence.moves[shown];
+  // A solution never undoes its own last move, so this only happens after a wrong turn.
+  const mistake = !playing && index > 0 && move === invert(sequence.moves[index - 1]);
   const color = (facelet: number) => COLOR_NAMES[sequence.states[0][facelet] as Face];
 
   return (
@@ -73,6 +75,7 @@ export function SolvePanel() {
         <Typography variant="body2" color="textSecondary" component="h1">Move {shown + 1} of {total}</Typography>
         <Typography component="p" sx={{ fontFamily: "var(--font-mono)", fontSize: 64, lineHeight: 1.25, fontWeight: 500, letterSpacing: "-0.05em" }}>{move}</Typography>
         <Typography variant="h3" component="p">{describe(move)}</Typography>
+        {mistake && <Typography variant="body2" color="textSecondary">That wasn’t the next move. This turn puts it back.</Typography>}
       </Box>
       <Box sx={{ borderTop: 1, borderColor: "divider", pt: 5, display: "grid", gap: 1 }}>
         <Typography variant="h4" component="h2">Holding your cube</Typography>

@@ -41,7 +41,7 @@ export function Stage() {
           Half turn (180°)
         </Typography>
       )}
-      <Box sx={{ position: "absolute", top: { xs: 0, md: 16 }, right: { xs: 12, md: 16 } }}>
+      <Box sx={{ position: "absolute", top: { xs: 0, md: 16 }, right: 16 }}>
         <Tooltip title="Reset the view">
           <IconButton aria-label="Reset the view" onClick={() => setFocus({ face: "home" })}><Rotate3d size={19} /></IconButton>
         </Tooltip>

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import {
-  applyMove, invert, invertAll, isSolved, randomState, SOLVED, suffixOf, type CubeState, type Move,
+  applyMove, invert, invertAll, isSolved, randomState, simplify, SOLVED, suffixOf, type CubeState, type Move,
 } from "@/features/cube/engine";
 import { useCubeStore } from "@/features/cube/store/cube-store";
 import { solver } from "@/features/solver/client";
@@ -41,7 +41,47 @@ function dismiss() {
   playback.setState({ sequence: null, index: 0, playing: false });
 }
 
+/** Rewrites the solution around the current position. `done` must lead to the cube on screen. */
+function replan(done: readonly Move[], rest: readonly Move[]) {
+  const { sequence } = playback.getState();
+  if (!sequence) return;
+  playback.setState({
+    sequence: buildSequence(sequence.kind, sequence.states[0], [...done, ...rest], sequence.origin),
+    index: done.length,
+  });
+}
+
+/** After going back past a mistake, drops the mistake and its correction from what is left. */
+function forgetMistakes() {
+  const { sequence, index } = playback.getState();
+  if (sequence?.kind !== "solution") return;
+  const rest = sequence.moves.slice(index);
+  const shorter = simplify(rest);
+  if (shorter.length < rest.length) replan(sequence.moves.slice(0, index), shorter);
+}
+
+/** Whether a solution is loaded with moves still to do. */
+const isSolving = () => {
+  const { sequence, index } = playback.getState();
+  return sequence?.kind === "solution" && index < sequence.moves.length;
+};
+
+/**
+ * The user turned the cube by hand during a solution. The way forward is always to undo that
+ * turn and carry on, which cancels out to nothing when it was the right one.
+ */
+function follow(move: Move) {
+  pause();
+  const { sequence, index } = playback.getState();
+  if (!sequence) return;
+  cube.getState().turnBy(move, TURN_MS);
+  const done = simplify([...sequence.moves.slice(0, index), move]);
+  const rest = isSolved(cube.getState().state) ? [] : simplify([invert(move), ...sequence.moves.slice(index)]);
+  replan(done, rest);
+}
+
 export function turn(move: Move) {
+  if (isSolving()) return follow(move);
   dismiss();
   const before = cube.getState().state;
   cube.getState().turnBy(move, TURN_MS);
@@ -49,6 +89,8 @@ export function turn(move: Move) {
 }
 
 export function undo() {
+  const { sequence, index } = playback.getState();
+  if (sequence && index > 0 && isSolving()) return follow(invert(sequence.moves[index - 1]));
   dismiss();
   const { past, future, turnBy, jumpTo, setHistory } = cube.getState();
   const entry = past.at(-1);
@@ -146,6 +188,7 @@ export function next() {
 export function previous() {
   pause();
   step(-1);
+  forgetMistakes();
 }
 
 export function seek(index: number) {
@@ -155,6 +198,7 @@ export function seek(index: number) {
   const target = Math.max(0, Math.min(index, sequence.moves.length));
   cube.getState().jumpTo(sequence.states[target]);
   playback.setState({ index: target });
+  forgetMistakes();
 }
 
 /** The cube has left the screen: hold a solution where it is, and finish a scramble. */

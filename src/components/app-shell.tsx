@@ -9,7 +9,7 @@ import { useColorScheme } from "@mui/material/styles";
 import { Box as Cube, Camera, GraduationCap, ListChecks, Moon, Paintbrush, Sun } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { CubeStage } from "@/features/cube/components/cube-stage";
 import { useCubeStore } from "@/features/cube/store/cube-store";
 import { solver } from "@/features/solver/client";
@@ -69,7 +69,23 @@ function NavLink({ href, label, icon: Icon, compact }: (typeof NAV)[number] & { 
   );
 }
 
+/**
+ * Every page opens at the top. Next.js only scrolls until some of the new page is visible, which
+ * can leave the cube above the screen. This runs before the cube measures where to fly to.
+ */
+function useStartAtTop() {
+  const path = usePathname();
+  const shown = useRef(path);
+  useLayoutEffect(() => {
+    // Reloading keeps the browser's own position.
+    if (shown.current === path) return;
+    shown.current = path;
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, [path]);
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
+  useStartAtTop();
   useEffect(() => {
     void useCubeStore.persist.rehydrate();
     void usePreferences.persist.rehydrate();
