@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { Move } from "../engine";
 import type { CubeSceneProps } from "./cube-scene";
 
 /**
@@ -6,7 +7,12 @@ import type { CubeSceneProps } from "./cube-scene";
  * and say what it should show. Its element moves between those places, so the cube can
  * travel from page to page instead of being rebuilt.
  */
-export const useStageStore = create<{ props: CubeSceneProps | null; ready: boolean }>()(() => ({ props: null, ready: false }));
+export const useStageStore = create<{
+  props: CubeSceneProps | null;
+  ready: boolean;
+  /** The move the arrow shows. It changes only once the cube has stopped turning. */
+  hint: Move | null;
+}>()(() => ({ props: null, ready: false, hint: null }));
 
 export const FLIGHT_MS = 560;
 export const FLIGHT_EASING = "cubic-bezier(0.3, 0, 0.1, 1)";

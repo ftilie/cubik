@@ -100,6 +100,35 @@ test("the cube goes straight to its place on the home page while that loads", as
   expect(Math.min(...heights)).toBeGreaterThan(Math.min(from, to) - 2);
 });
 
+test("the cube never falls back to the size it had on the last page", async ({ page }) => {
+  await page.goto("/learn");
+  await page.locator("canvas").waitFor();
+  await page.waitForTimeout(800);
+  await page.evaluate(() => {
+    const wrong: string[] = [];
+    Object.assign(window, { wrong });
+    const look = () => {
+      const canvas = document.querySelector("canvas")!;
+      const area = canvas.parentElement!.parentElement!;
+      if (Math.abs(canvas.clientHeight - area.clientHeight) > 1 || Math.abs(canvas.clientWidth - area.clientWidth) > 1) {
+        wrong.push(`${location.pathname}: ${canvas.clientWidth}x${canvas.clientHeight} in ${area.clientWidth}x${area.clientHeight}`);
+      }
+      requestAnimationFrame(look);
+    };
+    look();
+    // Scrolling makes the canvas measure itself again, a moment later. Keep that going throughout.
+    setInterval(() => window.dispatchEvent(new Event("scroll")), 56);
+  });
+  for (const name of ["Solve", "Studio", "Cubik home", "Editor", "Scan"]) {
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await page.getByRole("link", { name, exact: true }).click();
+    await page.waitForTimeout(900);
+    await page.getByRole("link", { name: "Learn", exact: true }).click();
+    await page.waitForTimeout(900);
+  }
+  expect(await page.evaluate(() => (window as unknown as { wrong: string[] }).wrong)).toEqual([]);
+});
+
 test("the header and stage buttons line up on a phone", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto("/studio");
@@ -152,6 +181,27 @@ test("solve by turning the cube by hand", async ({ page }) => {
   await page.keyboard.press("Shift+R");
   await expect(page.getByRole("heading", { name: "Solved", exact: true })).toBeVisible();
   expect(await state(page)).toBe(SOLVED);
+});
+
+test("the arrow moves on only after the cube has turned", async ({ page }) => {
+  await page.goto("/studio");
+  await page.locator("canvas").waitFor();
+  for (const key of ["Shift+U", "r", "r"]) await page.keyboard.press(key);
+  await page.goto("/solve");
+  await page.locator("canvas").waitFor();
+  await page.getByRole("button", { name: "Find a solution" }).click();
+  await expect(page.getByTestId("instruction")).toContainText("Move 1 of 2", { timeout: 30_000 });
+  // This label belongs to the arrow, which is itself drawn in the canvas.
+  await expect(page.getByText("Half turn (180°)")).toBeVisible();
+  const waited = await page.evaluate(() => new Promise<number>((resolve) => {
+    const start = performance.now();
+    (document.querySelector('button[aria-label="Next move"]') as HTMLElement).click();
+    const look = () => (document.body.innerText.includes("Half turn (180°)") ? requestAnimationFrame(look) : resolve(performance.now() - start));
+    requestAnimationFrame(look);
+  }));
+  // A half turn takes 784 ms.
+  expect(waited).toBeGreaterThan(700);
+  await expect(page.getByTestId("instruction")).toContainText("Move 2 of 2");
 });
 
 test("turn layers by button, keyboard and drag; undo; survive a reload", async ({ page }) => {

@@ -25,7 +25,8 @@ let cancelTimer = () => {};
 let ticket = 0;
 
 const stepMs = (move: Move) => {
-  const base = playback.getState().sequence?.kind === "scramble" ? 190 : 560;
+  // A solution is there to be followed. A scramble only has to be seen, so it goes at the pace of a turn by hand.
+  const base = playback.getState().sequence?.kind === "scramble" ? TURN_MS : 560;
   return (base * (suffixOf(move) === "2" ? 1.4 : 1)) / usePreferences.getState().speed;
 };
 

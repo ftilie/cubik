@@ -11,7 +11,7 @@ import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeom
 import { baseOf, faceletAt, FACELETS, moveFor, turnOf, type Axis, type Face, type Facelet, type Move, type Vec3 } from "../engine";
 import type { TurnEvent } from "../store/cube-store";
 import { between, lookFrom, place, poseOf, straighten, turnBetween, type Pose } from "./pose";
-import { FLIGHT_MS, onRedraw } from "./stage-store";
+import { FLIGHT_MS, onRedraw, stageHost, useStageStore } from "./stage-store";
 import { sticker as stickerColors } from "@/theme/tokens";
 
 export interface CubeSceneProps {
@@ -206,11 +206,10 @@ interface Animation {
  * came from and easing that offset to zero. Turns that arrive mid-animation wait briefly
  * in a queue, so quick input flows; the last thing drawn is always the logical state.
  */
-function Cubies({ state, turn, view, gripRef }: Pick<CubeSceneProps, "state" | "turn" | "view"> & { gripRef: RefObject<Grip | null> }) {
+function Cubies({ state, turn, view, gripRef, animationRef }: Pick<CubeSceneProps, "state" | "turn" | "view"> & { gripRef: RefObject<Grip | null>; animationRef: RefObject<Animation | null> }) {
   const pieces = useRef<(Group | null)[]>([]);
   const fade = useRef<{ from: Color[]; to: string; ms: number; ripple: number; elapsed: number | null } | null>(null);
   const seenView = useRef<string | null>(null);
-  const animation = useRef<Animation | null>(null);
   const queue = useRef<{ state: string; turn: TurnEvent }[]>([]);
   const seen = useRef(turn?.id);
   const latest = useRef(state);
@@ -242,13 +241,13 @@ function Cubies({ state, turn, view, gripRef }: Pick<CubeSceneProps, "state" | "
     const handover = held?.released && held.axis === axis && layers.length === 1 && layers[0] === held.layer;
     gripRef.current = null;
     paint(next);
-    animation.current = {
+    animationRef.current = {
       axis, layers, elapsed: null,
       from: (handover ? held.shown : 0) - quarters * QUARTER,
       ms: event.ms / hurry,
       curve: handover ? settle : glide,
     };
-    pose(axis, layers, animation.current.from);
+    pose(axis, layers, animationRef.current.from);
   };
 
   useLayoutEffect(() => {
@@ -261,12 +260,12 @@ function Cubies({ state, turn, view, gripRef }: Pick<CubeSceneProps, "state" | "
     seenView.current = view;
     if (opening || reducedMotion()) {
       queue.current = [];
-      animation.current = null;
+      animationRef.current = null;
       gripRef.current = null;
       paint(state);
       pose(0, [], 0);
     } else if (isNew) {
-      if (animation.current && queue.current.length < 4) queue.current.push({ state, turn });
+      if (animationRef.current && queue.current.length < 4) queue.current.push({ state, turn });
       else {
         queue.current = [];
         begin(state, turn, 1);
@@ -275,7 +274,7 @@ function Cubies({ state, turn, view, gripRef }: Pick<CubeSceneProps, "state" | "
       // A jump. Any layer still turning finishes on its own while the colours change.
       queue.current = [];
       gripRef.current = null;
-      if (!animation.current) pose(0, [], 0);
+      if (!animationRef.current) pose(0, [], 0);
       if (state !== (fade.current?.to ?? shown.current)) {
         fade.current = {
           from: TILE_MATERIALS.map((m) => m.color.clone()), to: state, elapsed: null,
@@ -304,9 +303,9 @@ function Cubies({ state, turn, view, gripRef }: Pick<CubeSceneProps, "state" | "
   useFrame((_, delta) => {
     const held = gripRef.current;
     if (held) {
-      if (animation.current) {
+      if (animationRef.current) {
         // Grabbing the cube mid-turn finishes that turn at once.
-        animation.current = null;
+        animationRef.current = null;
         queue.current = [];
         paint(latest.current);
       }
@@ -319,13 +318,13 @@ function Cubies({ state, turn, view, gripRef }: Pick<CubeSceneProps, "state" | "
       if (held.released || Math.abs(held.target - held.shown) > 0.0005) invalidate();
       return;
     }
-    const active = animation.current;
+    const active = animationRef.current;
     if (!active) return;
     active.elapsed = advance(active.elapsed, delta);
     const t = Math.min(1, active.elapsed / active.ms);
     pose(active.axis, active.layers, active.from * (1 - active.curve(t)));
     if (t === 1) {
-      animation.current = null;
+      animationRef.current = null;
       const next = queue.current.shift();
       if (next) begin(next.state, next.turn, 1.6 + queue.current.length);
     }
@@ -375,6 +374,22 @@ function Hint({ move }: { move: Move }) {
       </mesh>
     </group>
   );
+}
+
+/** Shows the next move only once the cube has made the last one, so the arrow never runs ahead of it. */
+function NextHint({ move, turn, animationRef }: { move: Move | null; turn?: TurnEvent | null; animationRef: RefObject<Animation | null> }) {
+  const group = useRef<Group>(null);
+  const shown = useStageStore((s) => s.hint);
+  const invalidate = useThree((s) => s.invalidate);
+  useEffect(() => invalidate(), [move, invalidate]);
+  useEffect(() => () => useStageStore.setState({ hint: null }), []);
+  useFrame(() => {
+    const turning = animationRef.current !== null;
+    if (!turning && shown !== move) useStageStore.setState({ hint: move });
+    // While the cube makes some other move, such as a step back, the old arrow would be wrong.
+    if (group.current) group.current.visible = !turning || turn?.move === shown;
+  });
+  return <group ref={group}>{shown && <Hint move={shown} />}</group>;
 }
 
 /** Reports the first drawn frame, so the loading state can hand over without a flash. */
@@ -439,10 +454,27 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
   }, [autoRotate, focus]);
   const gl = useThree((s) => s.gl);
   const setSize = useThree((s) => s.setSize);
+  const store = useThree((s) => s.get);
+  const set = useThree((s) => s.set);
   const scene = useThree((s) => s.scene);
   const camera = useThree((s) => s.camera) as PerspectiveCamera;
   const { width, height } = useThree((s) => s.size);
   const invalidate = useThree((s) => s.invalidate);
+
+  // The canvas measures itself a moment late. When the cube has just moved to another page, that
+  // would put it back to the size it had on the last one. So only its real size is ever accepted.
+  useLayoutEffect(() => {
+    const original = store().setSize;
+    set({
+      setSize: (w, h, top, left) => {
+        const { offsetWidth, offsetHeight } = stageHost();
+        const real = { width: offsetWidth || w, height: offsetHeight || h };
+        const { size } = store();
+        if (size.width !== real.width || size.height !== real.height) original(real.width, real.height, top, left);
+      },
+    });
+    return () => set({ setSize: original });
+  }, [store, set]);
 
   // Keep the whole cube, and the arrow around it, in frame at any aspect ratio.
   const half = MathUtils.degToRad(FOV / 2);
@@ -740,13 +772,14 @@ function softenEdges(shadow: Group | null) {
 
 export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus, autoRotate, zoom = false, onReady, view, dark = false }: CubeSceneProps) {
   const gripRef = useRef<Grip | null>(null);
+  const animationRef = useRef<Animation | null>(null);
   // Before the first frame, so the cube never appears at the wrong angle.
   useState(() => place(eye, openingPose(focus), 1));
   return (
     <Canvas
       shadows="percentage"
       // Ignore CSS transforms when measuring, so the entrance animation can scale the canvas.
-      resize={{ offsetSize: true }}
+      resize={{ offsetSize: true, scroll: false, debounce: 0 }}
       frameloop={autoRotate ? "always" : "demand"}
       dpr={[1, 2]}
       camera={{ fov: FOV, position: HOME.toArray(), near: 1, far: 60 }}
@@ -756,8 +789,8 @@ export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus,
       <Ready onReady={onReady} />
       <Rig focus={focus} autoRotate={autoRotate} zoom={zoom} view={view} />
       <Room dark={dark}>
-        <Cubies state={state} turn={turn} view={view} gripRef={gripRef} />
-        {hint && <Hint move={hint} />}
+        <Cubies state={state} turn={turn} view={view} gripRef={gripRef} animationRef={animationRef} />
+        <NextHint key={view} move={hint ?? null} turn={turn} animationRef={animationRef} />
         {(onTurn || onSticker) && <Pointer onTurn={onTurn} onSticker={onSticker} gripRef={gripRef} />}
       </Room>
     </Canvas>
