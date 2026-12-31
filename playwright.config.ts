@@ -14,6 +14,9 @@ export default defineConfig({
   projects: [
     { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } } },
     { name: "mobile", use: { ...devices["Pixel 7"] } },
+    // Safari animates differently from Chrome. Only the tests that are about that run here too.
+    { name: "safari", grep: /@safari/, use: { ...devices["Desktop Safari"], viewport: { width: 1440, height: 900 }, launchOptions: {} } },
+    { name: "safari-mobile", grep: /@safari/, use: { ...devices["iPhone 14"], launchOptions: {} } },
   ],
   webServer: { command: `pnpm start --port ${port}`, port, reuseExistingServer: !process.env.CI },
 });

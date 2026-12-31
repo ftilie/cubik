@@ -3,7 +3,7 @@
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Typography from "@mui/material/Typography";
-import { Camera, Paintbrush, Shuffle } from "lucide-react";
+import { Camera, CircleCheck, Paintbrush, Shuffle } from "lucide-react";
 import Link from "next/link";
 import { LoadingScreen } from "@/components/loading-screen";
 import { Notice } from "@/components/notice";
@@ -12,9 +12,9 @@ import { useCubeStore } from "@/features/cube/store/cube-store";
 import { usePlaybackStore } from "./playback-store";
 import { scramble, solve, useSolverStatus } from "./session";
 
-const Title = ({ title, children }: { title: string; children?: React.ReactNode }) => (
+const Title = ({ title, icon, children }: { title: string; icon?: React.ReactNode; children?: React.ReactNode }) => (
   <Box>
-    <Typography variant="h2" component="h1">{title}</Typography>
+    <Typography variant="h2" component="h1" sx={{ display: "flex", alignItems: "center", gap: 2 }}>{title}{icon}</Typography>
     {children && <Typography variant="body2" color="textSecondary">{children}</Typography>}
   </Box>
 );
@@ -56,7 +56,7 @@ export function SolvePanel() {
   if (index === total) {
     return (
       <>
-        <Title title="Solved">{`Done in ${total} move${total === 1 ? "" : "s"}. Press replay to watch it again.`}</Title>
+        <Title title="Solved" icon={<Box component={CircleCheck} size={22} aria-hidden sx={{ color: "success.main" }} />}>{`Done in ${total} move${total === 1 ? "" : "s"}. Press replay to watch it again.`}</Title>
         <Sources />
       </>
     );

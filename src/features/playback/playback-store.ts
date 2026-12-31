@@ -14,9 +14,11 @@ interface PlaybackStore {
   sequence: Sequence | null;
   index: number;
   playing: boolean;
+  /** The turn that completed the solution, while the cube is still there. Jumping to the end doesn’t count. */
+  finish: number | null;
 }
 
-export const usePlaybackStore = create<PlaybackStore>()(() => ({ sequence: null, index: 0, playing: false }));
+export const usePlaybackStore = create<PlaybackStore>()(() => ({ sequence: null, index: 0, playing: false, finish: null }));
 
 export function buildSequence(kind: Sequence["kind"], base: CubeState, moves: readonly Move[], origin = base): Sequence {
   const states = [base];

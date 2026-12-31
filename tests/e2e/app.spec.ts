@@ -100,6 +100,38 @@ test("the cube goes straight to its place on the home page while that loads", as
   expect(Math.min(...heights)).toBeGreaterThan(Math.min(from, to) - 2);
 });
 
+test("the cube glides all the way into place on every page", { tag: "@safari" }, async ({ page }) => {
+  await page.goto("/");
+  await page.locator("canvas").waitFor();
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => {
+    const seen: number[][] = [];
+    Object.assign(window, { seen });
+    const tick = document.createElement("div");
+    tick.style.cssText = "position:fixed;height:1px;width:1px;visibility:hidden";
+    document.body.append(tick);
+    // This runs after everything else in a frame, right before it is painted.
+    new ResizeObserver(() => {
+      const { x, y, width, height } = document.querySelector("canvas")!.getBoundingClientRect();
+      seen.push([x + width / 2, y + height / 2, Math.min(width, height)]);
+    }).observe(tick);
+    let wide = false;
+    const look = () => { tick.style.width = (wide = !wide) ? "2px" : "1px"; requestAnimationFrame(look); };
+    look();
+  });
+  const apart = (a: number[], b: number[]) => Math.hypot(...a.map((v, i) => v - b[i]));
+  for (const name of ["Editor", "Studio", "Learn", "Editor", "Solve", "Learn", "Scan", "Editor", "Cubik home", "Solve", "Editor"]) {
+    await page.evaluate(() => { (window as unknown as { seen: number[][] }).seen.length = 0; });
+    await page.getByRole("link", { name, exact: true }).filter({ visible: true }).click();
+    await page.waitForTimeout(1500);
+    const seen = await page.evaluate(() => (window as unknown as { seen: number[][] }).seen);
+    const whole = apart(seen[0], seen.at(-1)!);
+    const steps = seen.slice(1).map((s, i) => apart(s, seen[i])).filter((d) => d > 0.01);
+    // It slows down to a stop. Skipping the last part of the way would make the last step a big one.
+    expect(steps.at(-1) ?? 0, `the last step on the way to ${name}`).toBeLessThan(1 + whole * 0.03);
+  }
+});
+
 test("the cube never falls back to the size it had on the last page", async ({ page }) => {
   await page.goto("/learn");
   await page.locator("canvas").waitFor();
@@ -158,7 +190,75 @@ test("tumble the cube past its poles, then turn a layer that is upside down", as
   // The bottom is now on top, with the left face at the front left. Drag its middle layer to the right.
   const unit = Math.min(box.width, box.height) / 12;
   await drag(box.x + box.width / 2 - unit * 1.2, box.y + box.height / 2 + unit * 2, unit * 1.5, unit * 0.4);
-  expect(await state(page)).toBe(applyMoves(SOLVED, ["E'"]));
+  // The turn counts once its layer has snapped into place.
+  await expect.poll(() => state(page)).toBe(applyMoves(SOLVED, ["E'"]));
+
+  // A key pressed before that still comes second.
+  await drag(box.x + box.width / 2 - unit * 1.2, box.y + box.height / 2 + unit * 2, unit * 1.5, unit * 0.4);
+  await page.keyboard.press("r");
+  await expect.poll(() => state(page)).toBe(applyMoves(SOLVED, ["E'", "E'", "R"]));
+});
+
+test("a layer snaps into place when the drag stops, before the button is released", async ({ page }) => {
+  await page.goto("/studio");
+  await page.locator("canvas").waitFor();
+  await page.waitForTimeout(1000);
+  const box = (await page.locator("canvas").boundingBox())!;
+  const unit = Math.min(box.width, box.height) / 12;
+  const [x, y] = [box.x + box.width / 2 - unit, box.y + box.height / 2 + unit];
+  const look = async () => sharp(await page.locator("canvas").screenshot()).removeAlpha().raw().toBuffer();
+  const changed = (a: Buffer, b: Buffer) => a.reduce((n, v, i) => n + Number(Math.abs(v - b[i]) > 40), 0) / a.length;
+
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + unit * 1.4, y + unit * 0.4, { steps: 8 });
+  await page.waitForTimeout(600);
+  const waiting = await look();
+  expect(await state(page)).toBe(SOLVED);
+
+  // Moving on picks the layer up again, and stopping snaps it once more.
+  await page.mouse.move(x + unit * 0.7, y + unit * 0.2, { steps: 4 });
+  await page.mouse.move(x + unit * 1.4, y + unit * 0.4, { steps: 4 });
+  await page.waitForTimeout(600);
+  expect(changed(waiting, await look())).toBeLessThan(0.002);
+
+  await page.mouse.up();
+  await expect.poll(() => state(page)).not.toBe(SOLVED);
+  await page.waitForTimeout(500);
+  expect(changed(waiting, await look())).toBeLessThan(0.002);
+});
+
+test("the timeline slides away, and the cube grows with it", async ({ page }) => {
+  await page.goto("/studio");
+  await page.locator("canvas").waitFor();
+  await page.keyboard.press("r");
+  await page.goto("/solve");
+  await page.locator("canvas").waitFor();
+  await page.getByRole("button", { name: "Find a solution" }).click();
+  await page.getByRole("button", { name: "Next move" }).click();
+  await expect(page.getByRole("heading", { name: "Solved", exact: true })).toBeVisible();
+  await page.waitForTimeout(1000);
+  await page.evaluate(() => {
+    const bars = new Set<number>(), wrong: string[] = [];
+    Object.assign(window, { bars, wrong });
+    const channel = new MessageChannel();
+    // Runs just after each frame is painted.
+    channel.port1.onmessage = () => {
+      const canvas = document.querySelector("canvas")!, area = canvas.parentElement!.parentElement!;
+      bars.add(Math.round(document.querySelector(".MuiCollapse-root")?.clientHeight ?? 0));
+      if (Math.abs(canvas.clientHeight - area.clientHeight) > 1) wrong.push(`${canvas.clientHeight} in ${area.clientHeight}`);
+    };
+    const look = () => { channel.port2.postMessage(0); requestAnimationFrame(look); };
+    look();
+  });
+  await page.keyboard.press("u");
+  await expect(page.locator(".MuiCollapse-root")).toHaveCount(0);
+  const { bars, wrong } = await page.evaluate(() => {
+    const seen = window as unknown as { bars: Set<number>; wrong: string[] };
+    return { bars: seen.bars.size, wrong: seen.wrong };
+  });
+  expect(bars).toBeGreaterThan(4);
+  expect(wrong).toEqual([]);
 });
 
 test("solve by turning the cube by hand", async ({ page }) => {

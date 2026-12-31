@@ -161,3 +161,40 @@ it("ignores a solver reply that arrives after the cube changed", async () => {
   expect(await pending).toBe(false);
   expect(playback().sequence).toBeNull();
 });
+
+describe("finishing a solution", () => {
+  const load = async (moves: string) => {
+    session.load(applyMoves(SOLVED, parseMoves(moves)));
+    await session.solve();
+  };
+
+  it("counts when stepping, playing or turning by hand, each time anew", async () => {
+    await load("R U");
+    session.next();
+    expect(playback().finish).toBeNull();
+    session.next();
+    const first = playback().finish;
+    expect(first).not.toBeNull();
+    session.previous();
+    expect(playback().finish).toBeNull();
+    session.turn(playback().sequence!.moves[1]);
+    const second = playback().finish;
+    expect(second).not.toBeNull();
+    expect(second).not.toBe(first);
+    session.play();
+    await vi.runAllTimersAsync();
+    expect(playback().finish).not.toBeNull();
+    expect(playback().finish).not.toBe(second);
+    session.reset();
+    expect(playback().finish).toBeNull();
+  });
+
+  it("does not count when jumping to the end, or for a scramble", async () => {
+    await load("R U");
+    session.seek(2);
+    expect(playback().finish).toBeNull();
+    await session.scramble();
+    await vi.runAllTimersAsync();
+    expect(playback().finish).toBeNull();
+  });
+});

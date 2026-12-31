@@ -2,6 +2,7 @@
 
 import Box from "@mui/material/Box";
 import ButtonBase from "@mui/material/ButtonBase";
+import Collapse from "@mui/material/Collapse";
 import IconButton from "@mui/material/IconButton";
 import LinearProgress from "@mui/material/LinearProgress";
 import ToggleButton from "@mui/material/ToggleButton";
@@ -9,9 +10,9 @@ import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SPEEDS, usePreferences, type Speed } from "@/lib/preferences";
-import { usePlaybackStore } from "./playback-store";
+import { usePlaybackStore, type Sequence } from "./playback-store";
 import { next, pause, play, previous, seek } from "./session";
 
 const Control = ({ label, children, ...props }: { label: string; onClick: () => void; disabled?: boolean; children: React.ReactNode }) => (
@@ -20,9 +21,24 @@ const Control = ({ label, children, ...props }: { label: string; onClick: () => 
   </Tooltip>
 );
 
-/** The moves of the current scramble or solution, with playback controls. */
+/**
+ * The moves of the current scramble or solution, with playback controls. It slides in and out, so
+ * the stage above it, and the cube with it, changes size smoothly.
+ */
 export function Timeline() {
-  const { sequence, index, playing } = usePlaybackStore();
+  const live = usePlaybackStore();
+  // On its way out it still shows what it did last.
+  const [last, setLast] = useState(live);
+  if (live.sequence && live !== last) setLast(live);
+  const { sequence, index, playing } = live.sequence ? live : last;
+  return (
+    <Collapse in={live.sequence !== null} unmountOnExit inert={!live.sequence}>
+      {sequence && <Bar sequence={sequence} index={index} playing={playing} />}
+    </Collapse>
+  );
+}
+
+function Bar({ sequence, index, playing }: { sequence: Sequence; index: number; playing: boolean }) {
   const { speed, setSpeed } = usePreferences();
   const strip = useRef<HTMLDivElement>(null);
 
@@ -45,7 +61,6 @@ export function Timeline() {
     return () => observer.disconnect();
   }, [index, sequence]);
 
-  if (!sequence) return null;
   const total = sequence.moves.length;
   const noun = sequence.kind === "scramble" ? "Scramble" : "Solution";
 

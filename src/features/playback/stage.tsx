@@ -21,6 +21,7 @@ export function Stage() {
   const state = useCubeStore((s) => s.state);
   const turn = useCubeStore((s) => s.turn);
   const hint = usePlaybackStore((s) => (s.sequence?.kind === "solution" && !s.playing ? s.sequence.moves[s.index] : null));
+  const finish = usePlaybackStore((s) => s.finish);
   const shownHint = useStageStore((s) => s.hint);
   const [focus, setFocus] = useState<{ face: "home" } | null>(null);
   useShortcuts();
@@ -34,7 +35,7 @@ export function Stage() {
   }, []);
   return (
     <>
-      <CubeView view="main" label={`3D cube, ${isSolved(state) ? "solved" : "scrambled"}`} state={state} turn={turn} onTurn={turnCube} hint={hint} focus={focus} zoom />
+      <CubeView view="main" label={`3D cube, ${isSolved(state) ? "solved" : "scrambled"}`} state={state} turn={turn} onTurn={turnCube} hint={hint} focus={focus} celebrate={finish} zoom />
       {shownHint?.endsWith("2") && (
         <Typography
           variant="body2"

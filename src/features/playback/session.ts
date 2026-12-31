@@ -39,7 +39,7 @@ function dismiss() {
   if (!sequence) return;
   const { state, record } = cube.getState();
   if (state !== sequence.origin) record({ before: sequence.origin, after: state, move: null });
-  playback.setState({ sequence: null, index: 0, playing: false });
+  playback.setState({ sequence: null, index: 0, playing: false, finish: null });
 }
 
 /** Rewrites the solution around the current position. `done` must lead to the cube on screen. */
@@ -61,6 +61,9 @@ function forgetMistakes() {
   if (shorter.length < rest.length) replan(sequence.moves.slice(0, index), shorter);
 }
 
+/** Marks the solution as completed by the turn just made, or as not complete. */
+const setFinished = (finished: boolean) => playback.setState({ finish: finished ? (cube.getState().turn?.id ?? null) : null });
+
 /** Whether a solution is loaded with moves still to do. */
 const isSolving = () => {
   const { sequence, index } = playback.getState();
@@ -79,6 +82,7 @@ function follow(move: Move) {
   const done = simplify([...sequence.moves.slice(0, index), move]);
   const rest = isSolved(cube.getState().state) ? [] : simplify([invert(move), ...sequence.moves.slice(index)]);
   replan(done, rest);
+  setFinished(rest.length === 0);
 }
 
 export function turn(move: Move) {
@@ -173,6 +177,7 @@ function step(direction: 1 | -1): number {
   const ms = stepMs(move);
   cube.getState().turnBy(move, ms);
   playback.setState({ index: next, playing: playback.getState().playing && next < sequence.moves.length });
+  setFinished(sequence.kind === "solution" && next === sequence.moves.length);
   return ms;
 }
 
@@ -199,6 +204,7 @@ export function seek(index: number) {
   const target = Math.max(0, Math.min(index, sequence.moves.length));
   cube.getState().jumpTo(sequence.states[target]);
   playback.setState({ index: target });
+  setFinished(false);
   forgetMistakes();
 }
 

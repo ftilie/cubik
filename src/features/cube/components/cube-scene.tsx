@@ -10,6 +10,7 @@ import {
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { baseOf, faceletAt, FACELETS, moveFor, turnOf, type Axis, type Face, type Facelet, type Move, type Vec3 } from "../engine";
 import type { TurnEvent } from "../store/cube-store";
+import { Celebration } from "./celebration";
 import { between, lookFrom, place, poseOf, straighten, turnBetween, type Pose } from "./pose";
 import { FLIGHT_MS, onRedraw, stageHost, useStageStore } from "./stage-store";
 import { sticker as stickerColors } from "@/theme/tokens";
@@ -25,6 +26,8 @@ export interface CubeSceneProps {
   /** Swings the camera to a face. Pass a new object to repeat the same face. */
   focus?: { face: Face | "home" } | null;
   autoRotate?: boolean;
+  /** Spins the cube and throws confetti once it stops turning. Pass a new number each time. */
+  celebrate?: number | null;
   zoom?: boolean;
   onReady?: () => void;
   /** Names the page's cube. When it changes, the cube has arrived on another page. */
@@ -174,6 +177,10 @@ const CUBIES = [-1, 0, 1]
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const glide = (t: number) => (t < 0.5 ? 8 * t ** 4 : 1 - (-2 * t + 2) ** 4 / 2);
 const settle = (t: number) => 1 - (1 - t) ** 4;
+/** How fast a held layer closes in on the finger, as a share of the gap per second. */
+const FOLLOW_RATE = 28;
+/** How long a layer takes to snap into its new place. */
+const SNAP_MS = 340;
 
 /**
  * Animations advance by time drawn, not time passed. After a stall or a hidden tab they
@@ -185,10 +192,29 @@ const advance = (elapsed: number | null, delta: number) => (elapsed === null ? 0
 interface Grip {
   axis: Axis;
   layer: number;
-  /** Where the finger is, and where the layer has got to, in radians. */
+  /** Where the finger is, or once released, where the layer will rest, and where the layer has got to, in radians. */
   target: number;
   shown: number;
   released: boolean;
+  /** Set while the layer snaps to a new place, rather than following the finger or falling back. */
+  snap: { from: number; elapsed: number | null } | null;
+  /**
+   * Reports the turn. Updating the page takes long enough to hold up the cube, so a layer that is
+   * let go moves first, and this waits until it has arrived. Null when there is nothing to report.
+   */
+  land: (() => void) | null;
+}
+
+function snapTo(grip: Grip, quarters: number) {
+  grip.target = quarters * QUARTER;
+  grip.snap = quarters ? { from: grip.shown, elapsed: null } : null;
+}
+
+function land(grip: Grip | null) {
+  const report = grip?.land;
+  if (!grip || !report) return;
+  grip.land = null;
+  report();
 }
 
 interface Animation {
@@ -238,13 +264,15 @@ function Cubies({ state, turn, view, gripRef, animationRef }: Pick<CubeSceneProp
   const begin = (next: string, event: TurnEvent, hurry: number) => {
     const { axis, layers, quarters } = turnOf(event.move);
     const held = gripRef.current;
-    const handover = held?.released && held.axis === axis && layers.length === 1 && layers[0] === held.layer;
+    const handover = held?.released && !held.land && held.axis === axis && layers.length === 1 && layers[0] === held.layer;
     gripRef.current = null;
     paint(next);
     animationRef.current = {
       axis, layers, elapsed: null,
-      from: (handover ? held.shown : 0) - quarters * QUARTER,
-      ms: event.ms / hurry,
+      // A half turn goes the way it was dragged, whichever way its move is written.
+      from: handover ? held.shown - held.target : -quarters * QUARTER,
+      // What is left of the snap, which is the same curve over the time that remains.
+      ms: handover ? Math.max(1, SNAP_MS - (held.snap?.elapsed ?? 0)) : event.ms / hurry,
       curve: handover ? settle : glide,
     };
     pose(axis, layers, animationRef.current.from);
@@ -309,12 +337,16 @@ function Cubies({ state, turn, view, gripRef, animationRef }: Pick<CubeSceneProp
         queue.current = [];
         paint(latest.current);
       }
-      held.shown += (held.target - held.shown) * (1 - Math.exp(-28 * Math.min(delta, 0.05)));
+      if (held.snap) {
+        held.snap.elapsed = advance(held.snap.elapsed, delta);
+        held.shown = MathUtils.lerp(held.snap.from, held.target, settle(Math.min(1, held.snap.elapsed / SNAP_MS)));
+      } else held.shown += (held.target - held.shown) * (1 - Math.exp(-FOLLOW_RATE * Math.min(delta, 0.05)));
       pose(held.axis, [held.layer], held.shown);
-      if (held.released && Math.abs(held.shown) < 0.002) {
+      if (held.released && !held.target && Math.abs(held.shown) < 0.002) {
         gripRef.current = null;
         pose(held.axis, [], 0);
       }
+      if (held.released && Math.abs(held.target - held.shown) < 0.02) land(held);
       if (held.released || Math.abs(held.target - held.shown) > 0.0005) invalidate();
       return;
     }
@@ -408,6 +440,19 @@ const VIEWS: Record<Face | "home", Vec3> = {
   U: [0.22, 1, 0.42], D: [0.22, -1, 0.42], F: [0.34, 0.36, 1], R: [1, 0.36, 0.34], L: [-1, 0.36, 0.34], B: [-0.34, 0.36, -1],
 };
 const FOV = 30;
+/** Far enough away for the whole cube, and the arrow around it, to be in frame. */
+const DISTANCE = 2.8 / Math.sin(MathUtils.degToRad(FOV / 2));
+
+/**
+ * Fits the view to the shorter side of the canvas by widening the lens, never by stepping back. So the
+ * cube has the same perspective in every place, and a size that depends on that side alone. Without
+ * this its shape would jump when it moves to a page where its area has other proportions.
+ */
+function fit(camera: PerspectiveCamera, width: number, height: number) {
+  camera.aspect = width / height;
+  camera.fov = MathUtils.radToDeg(2 * Math.atan(Math.tan(MathUtils.degToRad(FOV / 2)) / Math.min(1, camera.aspect)));
+  camera.updateProjectionMatrix();
+}
 
 const poseFor = (face: Face | "home") => lookFrom(VIEWS[face]);
 const HOME_POSE = poseFor("home");
@@ -433,14 +478,22 @@ const roomRotation = () => eye.quaternion.clone().multiply(FROM_HOME);
 
 /** Dragging orbits only while this is on. Turning a layer switches it off. */
 const orbit = { enabled: true };
+/** One full turn of the whole cube, to celebrate. */
+interface Twirl {
+  elapsed: number | null;
+  /** How far it has turned, in radians. */
+  turned: number;
+  /** Where it started, and so where it ends. */
+  home: Pose | null;
+}
+const TWIRL_MS = 1500;
 const ZOOM = { min: 0.7, max: 1.5 };
 
 /**
  * Moves the eye. Dragging has no poles to stop at: the cube tumbles freely, as it would in
  * the hand, which orbit controls with a fixed "up" cannot do.
  */
-function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "autoRotate" | "zoom" | "view">) {
-  const fitted = useRef(1);
+function Rig({ focus, autoRotate, zoom, view, twirlRef }: Pick<CubeSceneProps, "focus" | "autoRotate" | "zoom" | "view"> & { twirlRef: RefObject<Twirl | null> }) {
   const glideRef = useRef<{ from: Pose; to: Pose; elapsed: number | null; ms: number } | null>(null);
   /** Rotation still to be applied, in radians, so that a drag eases out. */
   const pending = useRef({ x: 0, y: 0 });
@@ -476,37 +529,44 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
     return () => set({ setSize: original });
   }, [store, set]);
 
-  // Keep the whole cube, and the arrow around it, in frame at any aspect ratio.
-  const half = MathUtils.degToRad(FOV / 2);
-  const narrow = Math.atan(Math.tan(half) * Math.min(1, width / height));
-  const distance = 2.8 / Math.sin(narrow);
   useLayoutEffect(() => {
-    // Rescale rather than reset, so resizing keeps the user's zoom.
-    eye.position.multiplyScalar(distance / fitted.current);
-    fitted.current = distance;
-    camera.position.setLength(eye.position.length());
+    fit(camera, width, height);
     // Resizing clears the canvas. Draw again before the browser can show it empty.
     gl.render(scene, camera);
     invalidate();
-  }, [camera, distance, width, height, gl, scene, invalidate]);
+  }, [camera, width, height, gl, scene, invalidate]);
 
-  useEffect(() => onRedraw((w, h) => {
-    setSize(w, h);
-    gl.render(scene, camera);
-    invalidate();
-  }), [gl, scene, camera, setSize, invalidate]);
+  useEffect(() => {
+    const redraw = (w: number, h: number) => {
+      setSize(w, h);
+      fit(camera, w, h);
+      gl.render(scene, camera);
+      invalidate();
+    };
+    onRedraw(redraw);
+    // The canvas would follow a frame late while its place changes size, as when the timeline slides in or out.
+    const host = stageHost();
+    const observer = new ResizeObserver(() => {
+      const { offsetWidth: w, offsetHeight: h } = host;
+      const { size } = store();
+      if (w && h && (w !== size.width || h !== size.height)) redraw(w, h);
+    });
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [gl, scene, camera, setSize, store, invalidate]);
 
   // Leaving a page: keep its angle, or the one it was heading for.
   useEffect(() => () => {
-    if (!guided.current) resting = glideRef.current?.to ?? poseOf(eye, fitted.current);
+    if (!guided.current) resting = glideRef.current?.to ?? twirlRef.current?.home ?? poseOf(eye, DISTANCE);
     glideRef.current = null;
-  }, [view]);
+    twirlRef.current = null;
+  }, [view, twirlRef]);
 
   useEffect(() => {
     const arrived = atView.current !== view;
     atView.current = view;
     if (!arrived && !focus) return;
-    const from = poseOf(eye, fitted.current);
+    const from = poseOf(eye, DISTANCE);
     // A cube that is always rotating has no angle worth returning to. It only straightens up.
     const to = arrived && spinning.current ? straighten(from, HOME_POSE) : arrived ? openingPose(focus) : poseFor(focus!.face);
     // Big turns take longer, so the cube never whips round.
@@ -525,13 +585,15 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
     };
     const zoomBy = (factor: number) => {
       glideRef.current = null;
-      eye.position.setLength(MathUtils.clamp(eye.position.length() * factor, fitted.current * ZOOM.min, fitted.current * ZOOM.max));
+      eye.position.setLength(MathUtils.clamp(eye.position.length() * factor, DISTANCE * ZOOM.min, DISTANCE * ZOOM.max));
       invalidate();
     };
     const down = (e: PointerEvent) => {
       if (e.button > 0) return;
       fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       dragging.current = true;
+      // Catching the cube stops it.
+      twirlRef.current = null;
     };
     const move = (e: PointerEvent) => {
       const last = fingers.get(e.pointerId);
@@ -571,17 +633,18 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
       canvas.removeEventListener("wheel", wheel);
       dragging.current = false;
     };
-  }, [gl, zoom, invalidate]);
+  }, [gl, zoom, invalidate, twirlRef]);
 
   // Runs before the cube is posed to match.
   useFrame((_, delta) => {
     const active = glideRef.current;
     if (active) {
+      twirlRef.current = null;
       active.elapsed = advance(active.elapsed, delta);
       const { from, to, ms } = active;
       const t = ms ? Math.min(1, active.elapsed / ms) : 1;
       const k = MathUtils.smootherstep(t, 0, 1);
-      place(eye, between(from, to, k), distance);
+      place(eye, between(from, to, k), DISTANCE);
       if (t === 1) glideRef.current = null;
       invalidate();
       return;
@@ -591,7 +654,17 @@ function Rig({ focus, autoRotate, zoom, view }: Pick<CubeSceneProps, "focus" | "
     const x = left.x * share, y = left.y * share;
     left.x -= x;
     left.y -= y;
-    const spin = autoRotate && !dragging.current && !reducedMotion() ? 0.115 * Math.min(delta, 0.064) : 0;
+    let spin = autoRotate && !dragging.current && !reducedMotion() ? 0.115 * Math.min(delta, 0.064) : 0;
+    const twirl = twirlRef.current;
+    if (twirl) {
+      twirl.home ??= poseOf(eye, DISTANCE);
+      twirl.elapsed = advance(twirl.elapsed, delta);
+      const turned = Math.PI * 2 * MathUtils.smootherstep(twirl.elapsed, 0, TWIRL_MS);
+      spin += turned - twirl.turned;
+      twirl.turned = turned;
+      if (twirl.elapsed >= TWIRL_MS) twirlRef.current = null;
+      invalidate();
+    }
     if (Math.abs(x) + Math.abs(y) + spin < 1e-5) return;
     // Sideways turns about the room’s upright, so a level cube stays level; up and down about the screen.
     const upright = new Vector3(0, 1, 0).applyQuaternion(roomRotation());
@@ -649,6 +722,13 @@ function Room({ dark, children }: { dark: boolean; children: ReactNode }) {
   );
 }
 
+/**
+ * How long a mouse or trackpad drag may stand still before its layer snaps into place without waiting
+ * for the button. With three-finger drag, macOS reports letting go only well after the fingers have
+ * lifted, which would leave the layer half turned meanwhile. Moving on picks the layer up again.
+ */
+const STILL_MS = 120;
+
 /** One invisible box stands in for all 54 stickers, so picking costs a single raycast. */
 function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" | "onSticker"> & { gripRef: RefObject<Grip | null> }) {
   const camera = useThree((s) => s.camera);
@@ -656,6 +736,21 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
   const invalidate = useThree((s) => s.invalidate);
   const cleanup = useRef<(() => void) | null>(null);
   useEffect(() => () => cleanup.current?.(), []);
+
+  // Whatever the user does next comes after the turn they just made, even if its layer is still moving.
+  useEffect(() => {
+    const flush = (e?: Event) => {
+      // A click by pointer has already been seen as a pointerdown, and the one that follows letting go
+      // of the cube is no new action. Clicks made by code or assistive technology have no detail.
+      if (e?.type !== "click" || !(e as MouseEvent).detail) land(gripRef.current);
+    };
+    const events = ["pointerdown", "keydown", "click", "visibilitychange", "pagehide"];
+    events.forEach((name) => window.addEventListener(name, flush, true));
+    return () => {
+      events.forEach((name) => window.removeEventListener(name, flush, true));
+      flush();
+    };
+  }, [gripRef]);
 
   const down = (event: ThreeEvent<PointerEvent>) => {
     if (!event.face || cleanup.current || event.nativeEvent.button > 0) return;
@@ -668,6 +763,23 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
     let moved = false;
     let hold: { grip: Grip; x: number; y: number } | null = null;
     let last = { angle: 0, time: event.nativeEvent.timeStamp, speed: 0 };
+    /** Where the pointer last came to a stop, give or take a tremble. */
+    let stop = { x: clientX, y: clientY };
+    let still: ReturnType<typeof setTimeout> | undefined;
+    /** The quarter turns the layer has snapped to while the button is still down. */
+    let snapped: number | null = null;
+
+    /** The quarter turns to snap to. A quick flick counts as a turn even if it was short. */
+    const nearest = (flicked: boolean) => {
+      const flick = flicked && Math.abs(last.speed) > 0.0025 ? Math.sign(last.speed) * 0.6 : 0;
+      return MathUtils.clamp(Math.round((last.angle + flick) / QUARTER + Math.sign(last.angle) * 0.18), -2, 2);
+    };
+    const snap = () => {
+      if (!hold || gripRef.current !== hold.grip) return;
+      snapped = nearest(true);
+      snapTo(hold.grip, snapped);
+      invalidate();
+    };
 
     /** Picks the layer that this drag follows most closely on screen. */
     const grab = (dx: number, dy: number) => {
@@ -687,7 +799,7 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
         const axis = spin.findIndex((v) => Math.abs(v) > 0.5) as Axis;
         // Radians per pixel, so the layer keeps pace with the finger.
         const pace = (Math.sign(spin[axis]) * 0.95) / length ** 2;
-        hold = { grip: { axis, layer: cubie[axis], target: 0, shown: 0, released: false }, x: tip.x * pace, y: tip.y * pace };
+        hold = { grip: { axis, layer: cubie[axis], target: 0, shown: 0, released: false, snap: null, land: null }, x: tip.x * pace, y: tip.y * pace };
       }
     };
 
@@ -702,6 +814,15 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
         if (hold) gripRef.current = (hold as { grip: Grip }).grip;
       }
       if (!hold) return;
+      const strayed = Math.hypot(e.clientX - stop.x, e.clientY - stop.y);
+      if (!strayed || (snapped !== null && strayed < 4)) return;
+      snapped = null;
+      hold.grip.snap = null;
+      if (strayed >= 2) {
+        stop = { x: e.clientX, y: e.clientY };
+        clearTimeout(still);
+        if (e.pointerType === "mouse") still = setTimeout(snap, STILL_MS);
+      }
       hold.grip.target = MathUtils.clamp(dx * hold.x + dy * hold.y, -Math.PI, Math.PI);
       const elapsed = Math.max(1, e.timeStamp - last.time);
       last = { angle: hold.grip.target, time: e.timeStamp, speed: (hold.grip.target - last.angle) / elapsed };
@@ -715,16 +836,18 @@ function Pointer({ onTurn, onSticker, gripRef }: Pick<CubeSceneProps, "onTurn" |
       if (!hold || gripRef.current !== hold.grip) return;
       const held = hold.grip;
       held.released = true;
-      // A quick flick counts as a turn even if it was short.
-      const flick = Math.abs(last.speed) > 0.0025 && e.timeStamp - last.time < 80 ? Math.sign(last.speed) * 0.6 : 0;
-      const quarters = e.type === "pointerup" ? MathUtils.clamp(Math.round((held.target + flick) / QUARTER + Math.sign(held.target) * 0.18), -2, 2) : 0;
+      const quarters = e.type === "pointerup" ? (snapped ?? nearest(e.timeStamp - last.time < 80)) : 0;
+      // It may already be on its way.
+      if (snapped === null || e.type !== "pointerup") snapTo(held, quarters);
       if (quarters) {
         const base = moveFor(held.axis, held.layer, quarters > 0 ? 1 : -1);
-        onTurn?.(Math.abs(quarters) === 2 ? `${baseOf(base)}2` : base);
-      } else held.target = 0;
+        held.land = () => onTurn?.(Math.abs(quarters) === 2 ? `${baseOf(base)}2` : base);
+        if (reducedMotion()) land(held);
+      }
       invalidate();
     };
     cleanup.current = () => {
+      clearTimeout(still);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
@@ -770,11 +893,12 @@ function softenEdges(shadow: Group | null) {
   });
 }
 
-export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus, autoRotate, zoom = false, onReady, view, dark = false }: CubeSceneProps) {
+export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus, autoRotate, celebrate = null, zoom = false, onReady, view, dark = false }: CubeSceneProps) {
   const gripRef = useRef<Grip | null>(null);
   const animationRef = useRef<Animation | null>(null);
+  const twirlRef = useRef<Twirl | null>(null);
   // Before the first frame, so the cube never appears at the wrong angle.
-  useState(() => place(eye, openingPose(focus), 1));
+  useState(() => place(eye, openingPose(focus), DISTANCE));
   return (
     <Canvas
       shadows="percentage"
@@ -787,12 +911,18 @@ export default function CubeScene({ state, turn, onTurn, onSticker, hint, focus,
       style={{ touchAction: "none", cursor: onSticker ? "pointer" : "grab" }}
     >
       <Ready onReady={onReady} />
-      <Rig focus={focus} autoRotate={autoRotate} zoom={zoom} view={view} />
+      <Rig focus={focus} autoRotate={autoRotate} zoom={zoom} view={view} twirlRef={twirlRef} />
       <Room dark={dark}>
         <Cubies state={state} turn={turn} view={view} gripRef={gripRef} animationRef={animationRef} />
         <NextHint key={view} move={hint ?? null} turn={turn} animationRef={animationRef} />
         {(onTurn || onSticker) && <Pointer onTurn={onTurn} onSticker={onSticker} gripRef={gripRef} />}
       </Room>
+      <Celebration
+        id={celebrate}
+        view={view}
+        animationRef={animationRef}
+        onStart={() => { twirlRef.current = { elapsed: null, turned: 0, home: null }; }}
+      />
     </Canvas>
   );
 }

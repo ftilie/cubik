@@ -28,7 +28,7 @@ pnpm dev
 | --- | --- |
 | `pnpm build` | Production build. Every page is static. |
 | `pnpm test` | Unit and component tests |
-| `pnpm test:e2e` | Browser tests, desktop and mobile. Run `pnpm build` first, and `pnpm exec playwright install chromium` once. |
+| `pnpm test:e2e` | Browser tests, desktop and mobile. Run `pnpm build` first, and `pnpm exec playwright install chromium webkit` once. |
 | `pnpm lint`, `pnpm typecheck` | Static checks |
 | `pnpm icons` | Rebuilds the favicon and app icons from `public/logo.svg` |
 
